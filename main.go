@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
+	"sort"
 	"strings"
 )
+
+const version = "1.0.0"
 
 const prefix = "/cred"
 
@@ -15,6 +19,11 @@ func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "Usage: cred <customer>")
 		os.Exit(1)
+	}
+
+	if os.Args[1] == "--version" || os.Args[1] == "-v" {
+		fmt.Printf("cred %s\n", version)
+		return
 	}
 
 	if err := checkAWSCLI(); err != nil {
@@ -28,6 +37,10 @@ func main() {
 	}
 
 	customer := os.Args[1]
+	if !validName(customer) {
+		fmt.Fprintln(os.Stderr, "Invalid customer name. Use only letters, digits, '_', '.', or '-'.")
+		os.Exit(1)
+	}
 	runSession(customer)
 }
 
@@ -90,6 +103,10 @@ func runSession(customer string) {
 				continue
 			}
 			envName := args[1]
+			if !validName(envName) {
+				fmt.Println("Invalid environment name. Use only letters, digits, '_', '.', or '-'.")
+				continue
+			}
 			err := createEnv(customer, envName)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error creating environment: %v\n", err)
@@ -107,7 +124,16 @@ func runSession(customer string) {
 				fmt.Println("Already inside an environment. Type 'exit' to go back first.")
 				continue
 			}
-			env = args[1]
+			envName := args[1]
+			if !validName(envName) {
+				fmt.Println("Invalid environment name. Use only letters, digits, '_', '.', or '-'.")
+				continue
+			}
+			if !envExists(customer, envName) {
+				fmt.Printf("Environment '%s' does not exist. Use 'create %s' to create it.\n", envName, envName)
+				continue
+			}
+			env = envName
 
 		case "store":
 			if env == "" {
@@ -119,7 +145,10 @@ func runSession(customer string) {
 				continue
 			}
 			raw := strings.Join(args[1:], " ")
-			pairs := parsePairs(raw)
+			pairs, invalid := parsePairs(raw)
+			if len(invalid) > 0 {
+				fmt.Printf("Invalid key names (use letters, digits, '_', '.', '-'): %s\n", strings.Join(invalid, ", "))
+			}
 			if len(pairs) == 0 {
 				fmt.Println("No valid key=value pairs found.")
 				continue
@@ -136,6 +165,10 @@ func runSession(customer string) {
 				continue
 			}
 			key := args[1]
+			if !validName(key) {
+				fmt.Println("Invalid key name. Use only letters, digits, '_', '.', or '-'.")
+				continue
+			}
 			val, err := getParam(customer, env, key)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -171,6 +204,10 @@ func runSession(customer string) {
 				continue
 			}
 			key := args[1]
+			if !validName(key) {
+				fmt.Println("Invalid key name. Use only letters, digits, '_', '.', or '-'.")
+				continue
+			}
 			err := deleteParam(customer, env, key)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -216,8 +253,10 @@ func splitArgs(line string) []string {
 }
 
 // parsePairs parses "key=value,key=value,..." into a map.
-func parsePairs(raw string) map[string]string {
+// Returns valid pairs and a list of invalid key names.
+func parsePairs(raw string) (map[string]string, []string) {
 	result := make(map[string]string)
+	var invalid []string
 	parts := strings.Split(raw, ",")
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
@@ -227,11 +266,23 @@ func parsePairs(raw string) map[string]string {
 		}
 		key := strings.TrimSpace(part[:idx])
 		val := strings.TrimSpace(part[idx+1:])
-		if key != "" && val != "" {
-			result[key] = val
+		if key == "" || val == "" {
+			continue
 		}
+		if !validName(key) {
+			invalid = append(invalid, key)
+			continue
+		}
+		result[key] = val
 	}
-	return result
+	return result, invalid
+}
+
+// validName checks that a name is safe for use in SSM paths.
+var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.\-]+$`)
+
+func validName(name string) bool {
+	return validNameRe.MatchString(name)
 }
 
 // paramPath builds the full Parameter Store path for a key.
@@ -242,6 +293,17 @@ func paramPath(customer, env, key string) string {
 // envMarkerPath returns the path used to mark an environment as created.
 func envMarkerPath(customer, env string) string {
 	return fmt.Sprintf("%s/%s/%s/.env", prefix, customer, env)
+}
+
+// envExists checks whether an environment marker parameter exists.
+func envExists(customer, env string) bool {
+	path := envMarkerPath(customer, env)
+	cmd := exec.Command("aws", "ssm", "get-parameter",
+		"--name", path,
+		"--output", "json",
+	)
+	err := cmd.Run()
+	return err == nil
 }
 
 // createEnv creates a marker parameter to represent the environment.
@@ -311,71 +373,104 @@ func ssmPathPrefix(customer, env string) string {
 // listParams lists all parameter keys under a customer/environment path.
 func listParams(customer, env string) ([]string, error) {
 	pathPfx := ssmPathPrefix(customer, env)
-	cmd := exec.Command("aws", "ssm", "get-parameters-by-path",
-		"--path", pathPfx,
-		"--output", "json",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
-	}
-
-	var resp struct {
-		Parameters []struct {
-			Name string `json:"Name"`
-		} `json:"Parameters"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil {
-		return nil, fmt.Errorf("failed to parse response: %v", err)
-	}
 
 	var keys []string
-	for _, p := range resp.Parameters {
-		name := p.Name
-		short := strings.TrimPrefix(name, pathPfx)
-		if short == ".env" {
-			continue
+	nextToken := ""
+
+	for {
+		args := []string{"ssm", "get-parameters-by-path",
+			"--path", pathPfx,
+			"--output", "json",
 		}
-		keys = append(keys, short)
+		if nextToken != "" {
+			args = append(args, "--next-token", nextToken)
+		}
+
+		cmd := exec.Command("aws", args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
+
+		var resp struct {
+			Parameters []struct {
+				Name string `json:"Name"`
+			} `json:"Parameters"`
+			NextToken string `json:"NextToken"`
+		}
+		if err := json.Unmarshal(out, &resp); err != nil {
+			return nil, fmt.Errorf("failed to parse response: %v", err)
+		}
+
+		for _, p := range resp.Parameters {
+			short := strings.TrimPrefix(p.Name, pathPfx)
+			if short == ".env" {
+				continue
+			}
+			keys = append(keys, short)
+		}
+
+		if resp.NextToken == "" {
+			break
+		}
+		nextToken = resp.NextToken
 	}
+
+	sort.Strings(keys)
 	return keys, nil
 }
 
 // listEnvs lists all environments for a customer by looking at marker parameters.
 func listEnvs(customer string) ([]string, error) {
 	pathPfx := fmt.Sprintf("%s/%s/", prefix, customer)
-	cmd := exec.Command("aws", "ssm", "get-parameters-by-path",
-		"--path", pathPfx,
-		"--recursive",
-		"--output", "json",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
-	}
-
-	var resp struct {
-		Parameters []struct {
-			Name string `json:"Name"`
-		} `json:"Parameters"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil {
-		return nil, fmt.Errorf("failed to parse response: %v", err)
-	}
-
+	nextToken := ""
 	seen := make(map[string]bool)
-	for _, p := range resp.Parameters {
-		rest := strings.TrimPrefix(p.Name, pathPfx)
-		parts := strings.SplitN(rest, "/", 2)
-		if len(parts) >= 1 && parts[0] != "" {
-			seen[parts[0]] = true
+
+	for {
+		args := []string{"ssm", "get-parameters-by-path",
+			"--path", pathPfx,
+			"--recursive",
+			"--output", "json",
 		}
+		if nextToken != "" {
+			args = append(args, "--next-token", nextToken)
+		}
+
+		cmd := exec.Command("aws", args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
+
+		var resp struct {
+			Parameters []struct {
+				Name string `json:"Name"`
+			} `json:"Parameters"`
+			NextToken string `json:"NextToken"`
+		}
+		if err := json.Unmarshal(out, &resp); err != nil {
+			return nil, fmt.Errorf("failed to parse response: %v", err)
+		}
+
+		for _, p := range resp.Parameters {
+			rest := strings.TrimPrefix(p.Name, pathPfx)
+			parts := strings.SplitN(rest, "/", 2)
+			if len(parts) >= 1 && parts[0] != "" {
+				seen[parts[0]] = true
+			}
+		}
+
+		if resp.NextToken == "" {
+			break
+		}
+		nextToken = resp.NextToken
 	}
 
 	var envs []string
 	for e := range seen {
 		envs = append(envs, e)
 	}
+	sort.Strings(envs)
 	return envs, nil
 }
 
